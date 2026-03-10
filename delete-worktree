@@ -1,0 +1,417 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage: delete-worktree
+
+Validates the current linked Git worktree before removing it.
+
+Checks:
+  1. You are inside a linked worktree, not the main worktree.
+  2. The worktree is clean (including untracked files).
+  3. Every branch associated with this worktree is either fully pushed
+     or already merged into a pushed branch.
+
+If validation fails, the script prints every problem and offers a
+force-delete prompt (`y/N`).
+EOF
+}
+
+normalize_dir() {
+  (
+    cd "$1" >/dev/null 2>&1
+    pwd -P
+  ) || return 1
+}
+
+append_problem() {
+  problems+=("$1")
+}
+
+array_contains() {
+  local needle="$1"
+  shift || true
+  local item
+
+  for item in "$@"; do
+    if [ "$item" = "$needle" ]; then
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+branch_is_fully_pushed() {
+  local branch="$1"
+
+  if ! git rev-parse --verify --quiet "$branch@{upstream}" >/dev/null 2>&1; then
+    return 1
+  fi
+
+  git merge-base --is-ancestor "$branch" "$branch@{upstream}" >/dev/null 2>&1
+}
+
+ref_is_reachable_from_pushed() {
+  local ref="$1"
+  local candidate
+
+  # Bash 3.2 treats empty-array expansion as unbound under `set -u`.
+  for candidate in "${pushed_local_branches[@]+"${pushed_local_branches[@]}"}"; do
+    if git merge-base --is-ancestor "$ref" "$candidate" >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+
+  for candidate in "${remote_refs[@]+"${remote_refs[@]}"}"; do
+    case "$candidate" in
+      */HEAD)
+        continue
+        ;;
+    esac
+
+    if git merge-base --is-ancestor "$ref" "$candidate" >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+branch_is_fully_pushed_in_repo() {
+  local repo="$1"
+  local branch="$2"
+
+  if ! git -C "$repo" rev-parse --verify --quiet "$branch@{upstream}" >/dev/null 2>&1; then
+    return 1
+  fi
+
+  git -C "$repo" merge-base --is-ancestor "$branch" "$branch@{upstream}" >/dev/null 2>&1
+}
+
+ref_is_reachable_from_pushed_in_repo() {
+  local repo="$1"
+  local ref="$2"
+  local branch
+  local candidate
+  local repo_local_branches=()
+  local repo_pushed_local_branches=()
+  local repo_remote_refs=()
+
+  while IFS= read -r branch; do
+    [ -n "${branch:-}" ] || continue
+    repo_local_branches+=("$branch")
+  done < <(git -C "$repo" for-each-ref --format='%(refname:short)' refs/heads)
+
+  while IFS= read -r branch; do
+    [ -n "${branch:-}" ] || continue
+    repo_remote_refs+=("$branch")
+  done < <(git -C "$repo" for-each-ref --format='%(refname:short)' refs/remotes)
+
+  for branch in "${repo_local_branches[@]+"${repo_local_branches[@]}"}"; do
+    if branch_is_fully_pushed_in_repo "$repo" "$branch"; then
+      repo_pushed_local_branches+=("$branch")
+    fi
+  done
+
+  for candidate in "${repo_pushed_local_branches[@]+"${repo_pushed_local_branches[@]}"}"; do
+    if git -C "$repo" merge-base --is-ancestor "$ref" "$candidate" >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+
+  for candidate in "${repo_remote_refs[@]+"${repo_remote_refs[@]}"}"; do
+    case "$candidate" in
+      */HEAD)
+        continue
+        ;;
+    esac
+
+    if git -C "$repo" merge-base --is-ancestor "$ref" "$candidate" >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+current_worktree_branches() {
+  local ref
+  local path
+  local normalized_path
+
+  while IFS=$'\t' read -r ref path; do
+    [ -n "${path:-}" ] || continue
+    normalized_path=$(normalize_dir "$path" 2>/dev/null || true)
+    [ -n "${normalized_path:-}" ] || continue
+
+    if [ "$normalized_path" = "$repo_root" ]; then
+      printf '%s\n' "$ref"
+    fi
+  done < <(git for-each-ref --format='%(refname:short)%09%(worktreepath)' refs/heads)
+}
+
+inspect_submodules() {
+  local submodule_path
+  local submodule_repo
+  local current_branch
+  local head_short
+  local submodule_status
+
+  while IFS= read -r submodule_path; do
+    [ -n "${submodule_path:-}" ] || continue
+
+    use_force_remove=true
+    submodule_repo="$repo_root/$submodule_path"
+    submodule_status=$(git -C "$submodule_repo" status --porcelain=v1 --untracked-files=all --ignore-submodules=dirty 2>/dev/null || true)
+
+    if [ -n "$submodule_status" ]; then
+      append_problem "Submodule '$submodule_path' is dirty."
+      continue
+    fi
+
+    current_branch=$(git -C "$submodule_repo" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+    if [ -n "$current_branch" ]; then
+      if branch_is_fully_pushed_in_repo "$submodule_repo" "$current_branch"; then
+        continue
+      fi
+
+      if ref_is_reachable_from_pushed_in_repo "$submodule_repo" "$current_branch"; then
+        continue
+      fi
+
+      append_problem "Submodule '$submodule_path' branch '$current_branch' is neither fully pushed nor merged into any pushed branch."
+      continue
+    fi
+
+    head_short=$(git -C "$submodule_repo" rev-parse --short HEAD 2>/dev/null || true)
+    if ! ref_is_reachable_from_pushed_in_repo "$submodule_repo" HEAD; then
+      if [ -n "${head_short:-}" ]; then
+        append_problem "Submodule '$submodule_path' is detached at $head_short and is not reachable from any pushed branch."
+      else
+        append_problem "Submodule '$submodule_path' is detached and is not reachable from any pushed branch."
+      fi
+    fi
+  done < <(git -C "$repo_root" submodule foreach --quiet --recursive 'printf "%s\n" "$displaypath"' 2>/dev/null || true)
+}
+
+print_problems() {
+  local line
+
+  printf 'Refusing to remove worktree %s until these problems are acknowledged:\n' "$repo_root" >&2
+  for line in "${problems[@]+"${problems[@]}"}"; do
+    printf ' - %s\n' "$line" >&2
+  done
+
+  if [ -n "${status_output:-}" ]; then
+    printf 'Local changes:\n' >&2
+    while IFS= read -r line; do
+      printf '   %s\n' "$line" >&2
+    done <<<"$status_output"
+  fi
+}
+
+prompt_force_delete() {
+  local reply
+
+  printf 'Force delete this worktree? [y/N] ' >&2
+  read -r reply || true
+
+  case "$reply" in
+    y|Y|yes|YES)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+close_windows_for_app() {
+  local app_name="$1"
+  local target_path="$2"
+  local target_name
+
+  target_name=$(basename "$target_path")
+
+  [ "$(uname -s)" = "Darwin" ] || return 0
+  command -v osascript >/dev/null 2>&1 || return 0
+
+  APP_NAME="$app_name" TARGET_PATH="$target_path" TARGET_NAME="$target_name" osascript >/dev/null 2>&1 <<'APPLESCRIPT' || return 0
+on pathMatches(docPath, targetPath)
+  if docPath is missing value then return false
+  return docPath starts with targetPath
+end pathMatches
+
+on titleMatches(windowTitle, targetName)
+  if windowTitle is missing value then return false
+  return windowTitle contains targetName
+end titleMatches
+
+set appName to system attribute "APP_NAME"
+set targetPath to system attribute "TARGET_PATH"
+set targetName to system attribute "TARGET_NAME"
+
+tell application "System Events"
+  if not (exists process appName) then return
+
+  tell process appName
+    set windowList to every window
+
+    repeat with w in windowList
+      set shouldClose to false
+
+      try
+        set docPath to value of attribute "AXDocument" of w
+        if my pathMatches(docPath, targetPath) then set shouldClose to true
+      end try
+
+      if not shouldClose then
+        try
+          set windowTitle to name of w
+          if my titleMatches(windowTitle, targetName) then set shouldClose to true
+        end try
+      end if
+
+      if shouldClose then
+        try
+          perform action "AXClose" of w
+        end try
+      end if
+    end repeat
+  end tell
+end tell
+APPLESCRIPT
+}
+
+best_effort_close_windows() {
+  close_windows_for_app "Cursor" "$1"
+  close_windows_for_app "Rider" "$1"
+}
+
+main() {
+  local main_worktree
+  local current_branch
+  local head_short
+  local branch
+  local force_delete=false
+  local use_force_remove=false
+  local can_remove=true
+
+  if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+    usage
+    return 0
+  fi
+
+  if [ "$#" -ne 0 ]; then
+    usage >&2
+    return 1
+  fi
+
+  repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || die "Run this from inside a Git worktree."
+  repo_root=$(normalize_dir "$repo_root")
+
+  main_worktree=$(git worktree list --porcelain | sed -n 's/^worktree //p' | head -n1)
+  [ -n "$main_worktree" ] || die "Couldn't resolve the main Git worktree."
+  main_worktree=$(normalize_dir "$main_worktree")
+
+  problems=()
+  all_local_branches=()
+  pushed_local_branches=()
+  remote_refs=()
+  worktree_branches=()
+  status_output=$(git status --porcelain=v1 --untracked-files=all)
+
+  if [ "$repo_root" = "$main_worktree" ]; then
+    append_problem "Current directory is the main worktree ($main_worktree). Only linked worktrees can be removed."
+    can_remove=false
+  fi
+
+  if [ -n "$status_output" ]; then
+    append_problem "Working tree is not clean."
+  fi
+
+  while IFS= read -r branch; do
+    [ -n "${branch:-}" ] || continue
+    all_local_branches+=("$branch")
+  done < <(git for-each-ref --format='%(refname:short)' refs/heads)
+
+  while IFS= read -r branch; do
+    [ -n "${branch:-}" ] || continue
+    remote_refs+=("$branch")
+  done < <(git for-each-ref --format='%(refname:short)' refs/remotes)
+
+  while IFS= read -r branch; do
+    [ -n "${branch:-}" ] || continue
+    worktree_branches+=("$branch")
+  done < <(current_worktree_branches)
+
+  for branch in "${all_local_branches[@]+"${all_local_branches[@]}"}"; do
+    if branch_is_fully_pushed "$branch"; then
+      pushed_local_branches+=("$branch")
+    fi
+  done
+
+  current_branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+  if [ -n "$current_branch" ] && ! array_contains "$current_branch" "${worktree_branches[@]+"${worktree_branches[@]}"}"; then
+    worktree_branches+=("$current_branch")
+  fi
+
+  if [ "${#worktree_branches[@]}" -eq 0 ]; then
+    head_short=$(git rev-parse --short HEAD)
+    if ! ref_is_reachable_from_pushed HEAD; then
+      append_problem "HEAD is detached at $head_short and is not reachable from any pushed branch."
+    fi
+  else
+    for branch in "${worktree_branches[@]+"${worktree_branches[@]}"}"; do
+      if branch_is_fully_pushed "$branch"; then
+        continue
+      fi
+
+      if ref_is_reachable_from_pushed "$branch"; then
+        continue
+      fi
+
+      append_problem "Branch '$branch' is neither fully pushed nor merged into any pushed branch."
+    done
+  fi
+
+  inspect_submodules
+
+  if [ "${#problems[@]}" -gt 0 ]; then
+    print_problems
+
+    if [ "$can_remove" != true ]; then
+      printf 'This worktree cannot be removed by this script.\n' >&2
+      return 1
+    fi
+
+    if ! prompt_force_delete; then
+      printf 'Worktree was not removed.\n' >&2
+      return 1
+    fi
+
+    force_delete=true
+  fi
+
+  printf 'Closing matching Cursor and Rider windows when possible...\n'
+  best_effort_close_windows "$repo_root"
+
+  cd "$main_worktree"
+
+  if [ "$force_delete" = true ] || [ "$use_force_remove" = true ]; then
+    git worktree remove -f -f "$repo_root"
+  else
+    git worktree remove "$repo_root"
+  fi
+
+  printf 'Removed worktree: %s\n' "$repo_root"
+}
+
+main "$@"

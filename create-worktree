@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly RESERVED_BRANCHES_REGEX='^(main|master|staging|experimental|release)$'
+
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage: create-worktree <branch-name>
+
+Creates a worktree for the specified feature branch under:
+  ~/.git/worktrees/<repo_name>/<branch_name>/
+
+If the repo root contains a .sln or .slnx file, the worktree is opened in Rider.
+Otherwise, the worktree directory is opened in Cursor.
+EOF
+}
+
+normalize_dir() {
+  (
+    cd "$1" >/dev/null 2>&1
+    pwd -P
+  ) || return 1
+}
+
+open_with_app() {
+  local cli="$1"
+  local app="$2"
+  local target="$3"
+
+  if command -v "$cli" >/dev/null 2>&1; then
+    "$cli" "$target"
+    return
+  fi
+
+  if command -v open >/dev/null 2>&1 && open -a "$app" "$target" >/dev/null 2>&1; then
+    return
+  fi
+
+  die "Couldn't open '$target' in $app. Install $app or expose the '$cli' CLI."
+}
+
+find_solution() {
+  local repo_path="$1"
+  local matches=()
+  local candidate
+
+  shopt -s nullglob
+  for candidate in "$repo_path"/*.slnx "$repo_path"/*.sln; do
+    matches+=("$candidate")
+  done
+  shopt -u nullglob
+
+  if [ "${#matches[@]}" -gt 0 ]; then
+    printf '%s\n' "${matches[0]}"
+  fi
+}
+
+main() {
+  local repo_root
+  local main_worktree
+  local branch
+  local repo_name
+  local target
+  local branch_worktree
+  local solution
+
+  if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+    usage
+    return 0
+  fi
+
+  if [ "$#" -ne 1 ]; then
+    usage >&2
+    return 1
+  fi
+
+  branch="$1"
+
+  repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || die "Run this from inside a Git worktree."
+  repo_root=$(normalize_dir "$repo_root")
+
+  main_worktree=$(git worktree list --porcelain | sed -n 's/^worktree //p' | head -n1)
+  [ -n "$main_worktree" ] || die "Couldn't resolve the main Git worktree."
+  main_worktree=$(normalize_dir "$main_worktree")
+
+  [ "$repo_root" = "$main_worktree" ] || die "Run this from the main Git worktree: $main_worktree"
+
+  [ -n "$branch" ] || die "Branch name cannot be empty."
+  [[ ! "$branch" =~ $RESERVED_BRANCHES_REGEX ]] || die "Branch '$branch' is not a feature branch."
+  git show-ref --verify --quiet "refs/heads/$branch" || die "Local branch '$branch' does not exist."
+
+  repo_name=$(basename "$repo_root")
+  target="$HOME/.git/worktrees/$repo_name/$branch"
+  branch_worktree=$(git worktree list --porcelain | awk -v branch_ref="refs/heads/$branch" '
+    index($0, "worktree ") == 1 { wt = substr($0, 10); next }
+    index($0, "branch ") == 1 && substr($0, 8) == branch_ref { print wt; exit }
+  ')
+
+  [ ! -e "$target" ] || die "A worktree already exists at '$target'. This script does not reuse existing worktrees."
+
+  if [ -n "$branch_worktree" ]; then
+    branch_worktree=$(normalize_dir "$branch_worktree")
+    die "Branch '$branch' is already checked out in worktree: $branch_worktree"
+  fi
+
+  mkdir -p "$(dirname "$target")"
+  git worktree add "$target" "$branch"
+
+  solution=$(find_solution "$target" || true)
+
+  if [ -n "${solution:-}" ]; then
+    printf 'Opening %s in Rider\n' "$solution"
+    open_with_app rider Rider "$solution"
+  else
+    printf 'Opening %s in Cursor\n' "$target"
+    open_with_app cursor Cursor "$target"
+  fi
+}
+
+main "$@"
