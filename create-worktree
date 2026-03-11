@@ -13,7 +13,7 @@ usage() {
 Usage: create-worktree <branch-name>
 
 Creates a worktree for the specified feature branch under:
-  ~/.git/worktrees/<repo_name>/<branch_name>/
+  ~/.git-worktrees/worktrees/<repo_name>/<branch_name>/
 
 The branch name must not already exist locally.
 The worktree is created from the current worktree's HEAD, the new branch is
@@ -31,17 +31,36 @@ normalize_dir() {
   ) || return 1
 }
 
+resolve_cli_launcher() {
+  local cli="$1"
+  local cli_path
+
+  cli_path=$(command -v "$cli" 2>/dev/null || true)
+  [ -n "$cli_path" ] || return 1
+
+  printf '%s\n' "$cli_path"
+}
+
 open_with_app() {
   local cli="$1"
   local app="$2"
-  local target="$3"
+  local launch_dir="$3"
+  local target="$4"
+  local launcher
 
-  if command -v "$cli" >/dev/null 2>&1; then
-    "$cli" "$target"
+  launcher=$(resolve_cli_launcher "$cli" || true)
+  if [ -n "${launcher:-}" ]; then
+    (
+      cd "$launch_dir" >/dev/null 2>&1
+      "$launcher" "$target"
+    )
     return
   fi
 
-  if command -v open >/dev/null 2>&1 && open -a "$app" "$target" >/dev/null 2>&1; then
+  if command -v open >/dev/null 2>&1 && (
+    cd "$launch_dir" >/dev/null 2>&1
+    open -a "$app" "$target" >/dev/null 2>&1
+  ); then
     return
   fi
 
@@ -168,7 +187,7 @@ main() {
   git show-ref --verify --quiet "refs/heads/$branch" && die "Local branch '$branch' already exists. create-worktree only accepts new branch names."
 
   repo_name=$(basename "$main_worktree")
-  target="$HOME/.git/worktrees/$repo_name/$branch"
+  target="$HOME/.git-worktrees/worktrees/$repo_name/$branch"
 
   [ ! -e "$target" ] || die "A worktree already exists at '$target'. This script does not reuse existing worktrees."
 
@@ -187,11 +206,11 @@ main() {
   solution=$(find_solution "$target" || true)
 
   if [ -n "${solution:-}" ]; then
-    printf 'Opening %s in Rider\n' "$solution"
-    open_with_app rider Rider "$solution"
+    printf 'Opening %s in Rider\n' "$target"
+    open_with_app rider Rider "$target" "$target"
   else
     printf 'Opening %s in Cursor\n' "$target"
-    open_with_app cursor Cursor "$target"
+    open_with_app cursor Cursor "$target" "$target"
   fi
 }
 
