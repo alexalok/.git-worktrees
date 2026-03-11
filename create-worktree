@@ -15,6 +15,10 @@ Usage: create-worktree <branch-name>
 Creates a worktree for the specified feature branch under:
   ~/.git/worktrees/<repo_name>/<branch_name>/
 
+The branch name must not already exist locally.
+The worktree is created from the current worktree's HEAD, the new branch is
+created there, and local staged/unstaged/untracked changes are copied over.
+
 If the repo root contains a .sln or .slnx file, the worktree is opened in Rider.
 Otherwise, the worktree directory is opened in Cursor.
 EOF
@@ -60,14 +64,85 @@ find_solution() {
   fi
 }
 
+copy_untracked_files() {
+  local source_repo="$1"
+  local target_repo="$2"
+  local files_list="$3"
+  local relative_path
+
+  if [ ! -s "$files_list" ]; then
+    return 0
+  fi
+
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a --from0 --files-from="$files_list" "$source_repo"/ "$target_repo"/
+    return 0
+  fi
+
+  while IFS= read -r -d '' relative_path; do
+    mkdir -p "$(dirname "$target_repo/$relative_path")"
+    cp -pR "$source_repo/$relative_path" "$target_repo/$relative_path"
+  done <"$files_list"
+}
+
+copy_dirty_state() {
+  local source_repo="$1"
+  local target_repo="$2"
+  local staged_patch
+  local unstaged_patch
+  local untracked_files
+
+  [ -z "$(git -C "$source_repo" ls-files --unmerged)" ] || die "Cannot copy dirty state with unresolved merge conflicts."
+  [ "$(git -C "$source_repo" rev-parse HEAD)" = "$(git -C "$target_repo" rev-parse HEAD)" ] || die "Target worktree HEAD does not match the source worktree."
+
+  staged_patch=$(mktemp)
+  unstaged_patch=$(mktemp)
+  untracked_files=$(mktemp)
+
+  git -C "$source_repo" diff --binary --full-index --cached --no-color HEAD -- >"$staged_patch"
+  if [ -s "$staged_patch" ]; then
+    git -C "$target_repo" apply --index "$staged_patch"
+  fi
+
+  git -C "$source_repo" diff --binary --full-index --no-color -- >"$unstaged_patch"
+  if [ -s "$unstaged_patch" ]; then
+    git -C "$target_repo" apply "$unstaged_patch"
+  fi
+
+  git -C "$source_repo" ls-files --others --exclude-standard -z >"$untracked_files"
+  copy_untracked_files "$source_repo" "$target_repo" "$untracked_files"
+
+  rm -f "$staged_patch" "$unstaged_patch" "$untracked_files"
+}
+
 main() {
   local repo_root
   local main_worktree
   local branch
   local repo_name
   local target
-  local branch_worktree
+  local source_head
   local solution
+  local created_worktree=false
+  local created_branch=false
+
+  cleanup() {
+    local exit_code="$?"
+
+    trap - EXIT
+
+    if [ "$exit_code" -ne 0 ]; then
+      if [ "$created_worktree" = true ]; then
+        git worktree remove --force "$target" >/dev/null 2>&1 || true
+      fi
+
+      if [ "$created_branch" = true ]; then
+        git branch -D "$branch" >/dev/null 2>&1 || true
+      fi
+    fi
+
+    exit "$exit_code"
+  }
 
   if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
     usage
@@ -88,28 +163,26 @@ main() {
   [ -n "$main_worktree" ] || die "Couldn't resolve the main Git worktree."
   main_worktree=$(normalize_dir "$main_worktree")
 
-  [ "$repo_root" = "$main_worktree" ] || die "Run this from the main Git worktree: $main_worktree"
-
   [ -n "$branch" ] || die "Branch name cannot be empty."
   [[ ! "$branch" =~ $RESERVED_BRANCHES_REGEX ]] || die "Branch '$branch' is not a feature branch."
-  git show-ref --verify --quiet "refs/heads/$branch" || die "Local branch '$branch' does not exist."
+  git show-ref --verify --quiet "refs/heads/$branch" && die "Local branch '$branch' already exists. create-worktree only accepts new branch names."
 
-  repo_name=$(basename "$repo_root")
+  repo_name=$(basename "$main_worktree")
   target="$HOME/.git/worktrees/$repo_name/$branch"
-  branch_worktree=$(git worktree list --porcelain | awk -v branch_ref="refs/heads/$branch" '
-    index($0, "worktree ") == 1 { wt = substr($0, 10); next }
-    index($0, "branch ") == 1 && substr($0, 8) == branch_ref { print wt; exit }
-  ')
 
   [ ! -e "$target" ] || die "A worktree already exists at '$target'. This script does not reuse existing worktrees."
 
-  if [ -n "$branch_worktree" ]; then
-    branch_worktree=$(normalize_dir "$branch_worktree")
-    die "Branch '$branch' is already checked out in worktree: $branch_worktree"
-  fi
-
+  trap cleanup EXIT
   mkdir -p "$(dirname "$target")"
-  git worktree add "$target" "$branch"
+
+  source_head=$(git rev-parse --verify HEAD)
+  git worktree add --detach "$target" "$source_head"
+  created_worktree=true
+  git -C "$target" switch -c "$branch"
+  created_branch=true
+  copy_dirty_state "$repo_root" "$target"
+
+  trap - EXIT
 
   solution=$(find_solution "$target" || true)
 
