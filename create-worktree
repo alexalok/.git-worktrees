@@ -2,10 +2,15 @@
 set -euo pipefail
 
 readonly RESERVED_BRANCHES_REGEX='^(main|master|staging|experimental|release)$'
+readonly SETUP_WORKTREE_FILE='setup-worktree.toml'
 
 die() {
   printf '%s\n' "$*" >&2
   exit 1
+}
+
+warn() {
+  printf 'Warning: %s\n' "$*" >&2
 }
 
 usage() {
@@ -18,6 +23,11 @@ Creates a worktree for the specified feature branch under:
 The branch name must not already exist locally.
 The worktree is created from the current worktree's HEAD, the new branch is
 created there, and local staged/unstaged/untracked changes are copied over.
+
+If the repo root contains setup-worktree.toml, it is validated before the
+worktree is created. Supported top-level properties are:
+  - commands: shell commands to run inside the created worktree
+  - files: repo-root paths to copy after the dirty state is copied
 
 If the repo root contains a .sln or .slnx file, the worktree is opened in Rider.
 Otherwise, the worktree directory is opened in Cursor.
@@ -134,6 +144,222 @@ copy_dirty_state() {
   rm -f "$staged_patch" "$unstaged_patch" "$untracked_files"
 }
 
+make_temp_file() {
+  mktemp "${TMPDIR:-/tmp}/create-worktree.XXXXXX"
+}
+
+load_setup_config() {
+  local repo_root="$1"
+  local setup_path="$repo_root/$SETUP_WORKTREE_FILE"
+  local ignored=()
+  local key
+  local ignored_list
+
+  if [ ! -f "$setup_path" ]; then
+    return 0
+  fi
+
+  command -v python3 >/dev/null 2>&1 || die "python3 is required to parse '$SETUP_WORKTREE_FILE'."
+
+  SETUP_COMMANDS_FILE=$(make_temp_file)
+  SETUP_FILES_FILE=$(make_temp_file)
+  SETUP_IGNORED_FILE=$(make_temp_file)
+
+  # Use Python's built-in TOML parser for syntax validation and strict shape checks.
+  python3 - "$setup_path" "$SETUP_COMMANDS_FILE" "$SETUP_FILES_FILE" "$SETUP_IGNORED_FILE" <<'PY'
+from pathlib import Path, PurePosixPath
+import sys
+import tomllib
+
+setup_path = Path(sys.argv[1])
+commands_output = Path(sys.argv[2])
+files_output = Path(sys.argv[3])
+ignored_output = Path(sys.argv[4])
+
+
+def fail(message: str) -> None:
+    print(message, file=sys.stderr)
+    raise SystemExit(1)
+
+
+def write_null_delimited(path: Path, values: list[str]) -> None:
+    with path.open("wb") as handle:
+        for value in values:
+            handle.write(value.encode("utf-8"))
+            handle.write(b"\0")
+
+
+def validate_string_array(data: dict[str, object], key: str) -> list[str]:
+    value = data.get(key, [])
+    if not isinstance(value, list):
+        fail(f"Invalid {setup_path.name}: '{key}' must be an array of strings.")
+
+    result: list[str] = []
+    for index, item in enumerate(value, start=1):
+        if not isinstance(item, str):
+            fail(f"Invalid {setup_path.name}: '{key}[{index}]' must be a string.")
+        result.append(item)
+
+    return result
+
+
+def validate_setup_path(raw_path: str, index: int) -> None:
+    if not raw_path.startswith("/"):
+        fail(f"Invalid {setup_path.name}: 'files[{index}]' must start with '/'.")
+
+    path = PurePosixPath(raw_path)
+    if any(part in (".", "..") for part in path.parts):
+        fail(f"Invalid {setup_path.name}: 'files[{index}]' must not contain '.' or '..' segments.")
+
+
+try:
+    data = tomllib.loads(setup_path.read_text())
+except tomllib.TOMLDecodeError as exc:
+    fail(f"Invalid {setup_path.name}: {exc}")
+except OSError as exc:
+    fail(f"Couldn't read {setup_path}: {exc}")
+
+if not isinstance(data, dict):
+    fail(f"Invalid {setup_path.name}: top-level document must be a table.")
+
+supported_keys = {"commands", "files"}
+ignored_keys = sorted(key for key in data if key not in supported_keys)
+ignored_output.write_text("".join(f"{key}\n" for key in ignored_keys))
+
+commands = validate_string_array(data, "commands")
+files = validate_string_array(data, "files")
+
+for index, raw_path in enumerate(files, start=1):
+    validate_setup_path(raw_path, index)
+
+write_null_delimited(commands_output, commands)
+write_null_delimited(files_output, files)
+PY
+
+  while IFS= read -r key; do
+    [ -n "${key:-}" ] || continue
+    ignored+=("$key")
+  done <"$SETUP_IGNORED_FILE"
+
+  if [ "${#ignored[@]}" -eq 0 ]; then
+    return 0
+  fi
+
+  ignored_list="${ignored[0]}"
+  for key in "${ignored[@]:1}"; do
+    ignored_list="$ignored_list, $key"
+  done
+
+  warn "Ignoring unsupported properties in $SETUP_WORKTREE_FILE: $ignored_list"
+}
+
+resolve_setup_copy_path() {
+  local repo_root="$1"
+  local setup_path="$2"
+
+  python3 - "$repo_root" "$setup_path" <<'PY'
+from pathlib import Path
+import sys
+
+repo_root = Path(sys.argv[1]).resolve()
+setup_path = sys.argv[2]
+relative = setup_path[1:]
+
+if not relative:
+    print(repo_root)
+    raise SystemExit(0)
+
+candidate = repo_root / relative
+parent = candidate.parent.resolve(strict=False)
+
+try:
+    parent.relative_to(repo_root)
+except ValueError:
+    print(f"Path '{setup_path}' escapes repo root '{repo_root}'.", file=sys.stderr)
+    raise SystemExit(1)
+
+print(parent / candidate.name)
+PY
+}
+
+copy_setup_path() {
+  local source_repo="$1"
+  local target_repo="$2"
+  local setup_path="$3"
+  local source_path
+  local target_path
+
+  if ! source_path=$(resolve_setup_copy_path "$source_repo" "$setup_path"); then
+    die "Setup path '$setup_path' escapes the source repo root."
+  fi
+
+  if ! target_path=$(resolve_setup_copy_path "$target_repo" "$setup_path"); then
+    die "Setup path '$setup_path' escapes the target repo root."
+  fi
+
+  if [ ! -e "$source_path" ] && [ ! -L "$source_path" ]; then
+    warn "Setup path '$setup_path' does not exist in the source worktree. Skipping."
+    return 0
+  fi
+
+  if [ -L "$target_path" ]; then
+    warn "Setup path '$setup_path' resolves to a symlink in the destination worktree. Skipping."
+    return 0
+  fi
+
+  if [ -d "$source_path" ] && [ ! -L "$source_path" ]; then
+    if [ -e "$target_path" ]; then
+      warn "Setup directory '$setup_path' already exists in the destination worktree. Skipping."
+      return 0
+    fi
+
+    mkdir -p "$(dirname "$target_path")"
+    cp -pR "$source_path" "$target_path"
+    return 0
+  fi
+
+  if [ -d "$target_path" ]; then
+    warn "Setup path '$setup_path' points to a file in the source but a directory in the destination. Skipping."
+    return 0
+  fi
+
+  mkdir -p "$(dirname "$target_path")"
+  cp -pR "$source_path" "$target_path"
+}
+
+copy_setup_files() {
+  local source_repo="$1"
+  local target_repo="$2"
+  local setup_path
+
+  if [ -z "${SETUP_FILES_FILE:-}" ] || [ ! -s "$SETUP_FILES_FILE" ]; then
+    return 0
+  fi
+
+  while IFS= read -r -d '' setup_path; do
+    copy_setup_path "$source_repo" "$target_repo" "$setup_path"
+  done <"$SETUP_FILES_FILE"
+}
+
+run_setup_commands() {
+  local target_repo="$1"
+  local command
+  local command_index=0
+
+  if [ -z "${SETUP_COMMANDS_FILE:-}" ] || [ ! -s "$SETUP_COMMANDS_FILE" ]; then
+    return 0
+  fi
+
+  while IFS= read -r -d '' command; do
+    command_index=$((command_index + 1))
+    printf 'Running setup command %s: %s\n' "$command_index" "$command"
+    (
+      cd "$target_repo" >/dev/null 2>&1
+      bash -c "$command"
+    ) || die "Setup command $command_index failed."
+  done <"$SETUP_COMMANDS_FILE"
+}
+
 main() {
   local repo_root
   local main_worktree
@@ -143,21 +369,19 @@ main() {
   local source_head
   local solution
   local created_worktree=false
-  local created_branch=false
+  local SETUP_COMMANDS_FILE=''
+  local SETUP_FILES_FILE=''
+  local SETUP_IGNORED_FILE=''
 
   cleanup() {
     local exit_code="$?"
 
     trap - EXIT
 
-    if [ "$exit_code" -ne 0 ]; then
-      if [ "$created_worktree" = true ]; then
-        git worktree remove --force "$target" >/dev/null 2>&1 || true
-      fi
+    rm -f "${SETUP_COMMANDS_FILE:-}" "${SETUP_FILES_FILE:-}" "${SETUP_IGNORED_FILE:-}"
 
-      if [ "$created_branch" = true ]; then
-        git branch -D "$branch" >/dev/null 2>&1 || true
-      fi
+    if [ "$exit_code" -ne 0 ] && [ "$created_worktree" = true ]; then
+      printf 'Worktree preserved at %s\n' "$target" >&2
     fi
 
     exit "$exit_code"
@@ -192,16 +416,16 @@ main() {
   [ ! -e "$target" ] || die "A worktree already exists at '$target'. This script does not reuse existing worktrees."
 
   trap cleanup EXIT
+  load_setup_config "$repo_root"
   mkdir -p "$(dirname "$target")"
 
   source_head=$(git rev-parse --verify HEAD)
   git worktree add --detach "$target" "$source_head"
   created_worktree=true
   git -C "$target" switch -c "$branch"
-  created_branch=true
   copy_dirty_state "$repo_root" "$target"
-
-  trap - EXIT
+  copy_setup_files "$repo_root" "$target"
+  run_setup_commands "$target"
 
   solution=$(find_solution "$target" || true)
 
