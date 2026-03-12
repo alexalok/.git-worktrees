@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+normalize_dir() {
+  (
+    cd "$1" >/dev/null 2>&1
+    pwd -P
+  ) || return 1
+}
+
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "codex-workspace must be run from inside a linked Git worktree."
+
+git_dir=$(git rev-parse --git-dir 2>/dev/null) || die "Couldn't determine the current Git directory."
+git_common_dir=$(git rev-parse --git-common-dir 2>/dev/null) || die "Couldn't determine the shared Git directory."
+
+git_dir=$(normalize_dir "$git_dir") || die "Couldn't resolve the current Git directory."
+git_common_dir=$(normalize_dir "$git_common_dir") || die "Couldn't resolve the shared Git directory."
+
+[ "$git_dir" != "$git_common_dir" ] || die "codex-workspace must be run from a linked Git worktree, not the main worktree."
+
+main_worktree_dir=$(normalize_dir "$git_common_dir/..") || die "Couldn't resolve the main worktree directory."
+
+exec codex --add-dir "$main_worktree_dir" "$@"
