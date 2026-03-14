@@ -233,68 +233,6 @@ prompt_force_delete() {
   esac
 }
 
-close_windows_for_app() {
-  local app_name="$1"
-  local target_path="$2"
-  local target_name
-
-  target_name=$(basename "$target_path")
-
-  [ "$(uname -s)" = "Darwin" ] || return 0
-  command -v osascript >/dev/null 2>&1 || return 0
-
-  APP_NAME="$app_name" TARGET_PATH="$target_path" TARGET_NAME="$target_name" osascript >/dev/null 2>&1 <<'APPLESCRIPT' || return 0
-on pathMatches(docPath, targetPath)
-  if docPath is missing value then return false
-  return docPath starts with targetPath
-end pathMatches
-
-on titleMatches(windowTitle, targetName)
-  if windowTitle is missing value then return false
-  return windowTitle contains targetName
-end titleMatches
-
-set appName to system attribute "APP_NAME"
-set targetPath to system attribute "TARGET_PATH"
-set targetName to system attribute "TARGET_NAME"
-
-tell application "System Events"
-  if not (exists process appName) then return
-
-  tell process appName
-    set windowList to every window
-
-    repeat with w in windowList
-      set shouldClose to false
-
-      try
-        set docPath to value of attribute "AXDocument" of w
-        if my pathMatches(docPath, targetPath) then set shouldClose to true
-      end try
-
-      if not shouldClose then
-        try
-          set windowTitle to name of w
-          if my titleMatches(windowTitle, targetName) then set shouldClose to true
-        end try
-      end if
-
-      if shouldClose then
-        try
-          perform action "AXClose" of w
-        end try
-      end if
-    end repeat
-  end tell
-end tell
-APPLESCRIPT
-}
-
-best_effort_close_windows() {
-  close_windows_for_app "Cursor" "$1"
-  close_windows_for_app "Rider" "$1"
-}
-
 main() {
   local main_worktree
   local current_branch
@@ -399,9 +337,6 @@ main() {
 
     force_delete=true
   fi
-
-  printf 'Closing matching Cursor and Rider windows when possible...\n'
-  best_effort_close_windows "$repo_root"
 
   cd "$main_worktree"
 
