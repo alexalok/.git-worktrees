@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-die() {
-  printf '%s\n' "$*" >&2
-  exit 1
+warn() {
+  printf 'Warning: %s\n' "$*" >&2
 }
 
 normalize_dir() {
@@ -13,16 +12,38 @@ normalize_dir() {
   ) || return 1
 }
 
-git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "codex-workspace must be run from inside a linked Git worktree."
+codex_args=()
 
-git_dir=$(git rev-parse --git-dir 2>/dev/null) || die "Couldn't determine the current Git directory."
-git_common_dir=$(git rev-parse --git-common-dir 2>/dev/null) || die "Couldn't determine the shared Git directory."
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git_dir=$(git rev-parse --git-dir 2>/dev/null || true)
+  git_common_dir=$(git rev-parse --git-common-dir 2>/dev/null || true)
 
-git_dir=$(normalize_dir "$git_dir") || die "Couldn't resolve the current Git directory."
-git_common_dir=$(normalize_dir "$git_common_dir") || die "Couldn't resolve the shared Git directory."
+  if [ -z "$git_dir" ] || [ -z "$git_common_dir" ]; then
+    warn "Couldn't determine the current Git worktree details. Running codex without adding the main worktree."
+  else
+    git_dir=$(normalize_dir "$git_dir" 2>/dev/null || true)
+    git_common_dir=$(normalize_dir "$git_common_dir" 2>/dev/null || true)
 
-[ "$git_dir" != "$git_common_dir" ] || die "codex-workspace must be run from a linked Git worktree, not the main worktree."
+    if [ -z "$git_dir" ] || [ -z "$git_common_dir" ]; then
+      warn "Couldn't resolve the current Git worktree paths. Running codex without adding the main worktree."
+    elif [ "$git_dir" = "$git_common_dir" ]; then
+      warn "Current directory is the main Git worktree. Running codex without adding another worktree."
+    else
+      main_worktree_dir=$(normalize_dir "$git_common_dir/.." 2>/dev/null || true)
 
-main_worktree_dir=$(normalize_dir "$git_common_dir/..") || die "Couldn't resolve the main worktree directory."
+      if [ -z "$main_worktree_dir" ]; then
+        warn "Couldn't resolve the main worktree directory. Running codex without adding it."
+      else
+        codex_args+=(--add-dir "$main_worktree_dir")
+      fi
+    fi
+  fi
+else
+  warn "Current directory is not inside a Git repository. Running codex without adding a main worktree."
+fi
 
-exec codex --add-dir "$main_worktree_dir" "$@"
+if [ "${#codex_args[@]}" -gt 0 ]; then
+  exec codex "${codex_args[@]}" "$@"
+fi
+
+exec codex "$@"
