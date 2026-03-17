@@ -8,7 +8,7 @@ die() {
 
 usage() {
   cat <<'EOF'
-Usage: delete-worktree
+Usage: delete-worktree [-y]
 
 Validates the current linked Git worktree before removing it.
 
@@ -20,6 +20,10 @@ Checks:
 
 If validation fails, the script prints every problem and offers a
 force-delete prompt (`y/N`).
+
+Options:
+  -y        Automatically answer yes to the force-delete prompt.
+  -h, --help Show this help text.
 EOF
 }
 
@@ -238,19 +242,27 @@ main() {
   local current_branch
   local head_short
   local branch
+  local agree_to_force_delete=false
   local force_delete=false
   local use_force_remove=false
   local can_remove=true
 
-  if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
-    usage
-    return 0
-  fi
-
-  if [ "$#" -ne 0 ]; then
-    usage >&2
-    return 1
-  fi
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --help|-h)
+        usage
+        return 0
+        ;;
+      -y)
+        agree_to_force_delete=true
+        ;;
+      *)
+        usage >&2
+        return 1
+        ;;
+    esac
+    shift
+  done
 
   repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || die "Run this from inside a Git worktree."
   repo_root=$(normalize_dir "$repo_root")
@@ -330,9 +342,13 @@ main() {
       return 1
     fi
 
-    if ! prompt_force_delete; then
-      printf 'Worktree was not removed.\n' >&2
-      return 1
+    if [ "$agree_to_force_delete" = true ]; then
+      printf 'Proceeding because -y was provided.\n' >&2
+    else
+      if ! prompt_force_delete; then
+        printf 'Worktree was not removed.\n' >&2
+        return 1
+      fi
     fi
 
     force_delete=true
