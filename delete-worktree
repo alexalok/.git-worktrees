@@ -15,8 +15,7 @@ Validates the current linked Git worktree before removing it.
 Checks:
   1. You are inside a linked worktree, not the main worktree.
   2. The worktree is clean (including untracked files).
-  3. Every branch associated with this worktree is either fully pushed
-     or already merged into a pushed branch.
+  3. If HEAD is detached, it is reachable from a pushed branch.
 
 If validation fails, the script prints every problem and offers a
 force-delete prompt (`y/N`).
@@ -36,20 +35,6 @@ normalize_dir() {
 
 append_problem() {
   problems+=("$1")
-}
-
-array_contains() {
-  local needle="$1"
-  shift || true
-  local item
-
-  for item in "$@"; do
-    if [ "$item" = "$needle" ]; then
-      return 0
-    fi
-  done
-
-  return 1
 }
 
 branch_is_fully_pushed() {
@@ -145,22 +130,6 @@ ref_is_reachable_from_pushed_in_repo() {
   return 1
 }
 
-current_worktree_branches() {
-  local ref
-  local path
-  local normalized_path
-
-  while IFS=$'\t' read -r ref path; do
-    [ -n "${path:-}" ] || continue
-    normalized_path=$(normalize_dir "$path" 2>/dev/null || true)
-    [ -n "${normalized_path:-}" ] || continue
-
-    if [ "$normalized_path" = "$repo_root" ]; then
-      printf '%s\n' "$ref"
-    fi
-  done < <(git for-each-ref --format='%(refname:short)%09%(worktreepath)' refs/heads)
-}
-
 inspect_submodules() {
   local submodule_path
   local submodule_repo
@@ -239,7 +208,6 @@ prompt_force_delete() {
 
 main() {
   local main_worktree
-  local current_branch
   local head_short
   local branch
   local agree_to_force_delete=false
@@ -275,7 +243,6 @@ main() {
   all_local_branches=()
   pushed_local_branches=()
   remote_refs=()
-  worktree_branches=()
   status_output=$(git status --porcelain=v1 --untracked-files=all)
 
   if [ "$repo_root" = "$main_worktree" ]; then
@@ -297,39 +264,17 @@ main() {
     remote_refs+=("$branch")
   done < <(git for-each-ref --format='%(refname:short)' refs/remotes)
 
-  while IFS= read -r branch; do
-    [ -n "${branch:-}" ] || continue
-    worktree_branches+=("$branch")
-  done < <(current_worktree_branches)
-
   for branch in "${all_local_branches[@]+"${all_local_branches[@]}"}"; do
     if branch_is_fully_pushed "$branch"; then
       pushed_local_branches+=("$branch")
     fi
   done
 
-  current_branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
-  if [ -n "$current_branch" ] && ! array_contains "$current_branch" "${worktree_branches[@]+"${worktree_branches[@]}"}"; then
-    worktree_branches+=("$current_branch")
-  fi
-
-  if [ "${#worktree_branches[@]}" -eq 0 ]; then
+  if ! git symbolic-ref --quiet --short HEAD >/dev/null 2>&1; then
     head_short=$(git rev-parse --short HEAD)
     if ! ref_is_reachable_from_pushed HEAD; then
       append_problem "HEAD is detached at $head_short and is not reachable from any pushed branch."
     fi
-  else
-    for branch in "${worktree_branches[@]+"${worktree_branches[@]}"}"; do
-      if branch_is_fully_pushed "$branch"; then
-        continue
-      fi
-
-      if ref_is_reachable_from_pushed "$branch"; then
-        continue
-      fi
-
-      append_problem "Branch '$branch' is neither fully pushed nor merged into any pushed branch."
-    done
   fi
 
   inspect_submodules
