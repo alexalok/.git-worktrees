@@ -29,8 +29,7 @@ worktree is created. Supported top-level properties are:
   - commands: shell commands to run inside the created worktree
   - files: repo-root paths to copy after the dirty state is copied
 
-If the repo root contains a .sln or .slnx file, the worktree is opened in Rider.
-Otherwise, the worktree directory is opened in Cursor.
+The created worktree is opened in Visual Studio Code.
 EOF
 }
 
@@ -75,22 +74,6 @@ open_with_app() {
   fi
 
   die "Couldn't open '$target' in $app. Install $app or expose the '$cli' CLI."
-}
-
-find_solution() {
-  local repo_path="$1"
-  local matches=()
-  local candidate
-
-  shopt -s nullglob
-  for candidate in "$repo_path"/*.slnx "$repo_path"/*.sln; do
-    matches+=("$candidate")
-  done
-  shopt -u nullglob
-
-  if [ "${#matches[@]}" -gt 0 ]; then
-    printf '%s\n' "${matches[0]}"
-  fi
 }
 
 copy_untracked_files() {
@@ -427,15 +410,8 @@ main() {
   copy_setup_files "$repo_root" "$target"
   run_setup_commands "$target"
 
-  solution=$(find_solution "$target" || true)
-
-  if [ -n "${solution:-}" ]; then
-    printf 'Opening %s in Rider\n' "$target"
-    open_with_app rider Rider "$target" "$target"
-  else
-    printf 'Opening %s in Cursor\n' "$target"
-    open_with_app cursor Cursor "$target" "$target"
-  fi
+  printf 'Opening %s in Visual Studio Code\n' "$target"
+  open_with_app code "Visual Studio Code" "$target" "$target"
 }
 
 main "$@"
