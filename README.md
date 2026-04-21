@@ -2,7 +2,7 @@
 
 Small shell helpers for a Git worktree-based workflow:
 
-- `create-worktree`: create a new linked worktree for a new feature branch, copy the current dirty state into it, optionally copy extra files, optionally run setup commands, then open it in Visual Studio Code
+- `create-worktree`: create a linked worktree for a feature branch, copy the current dirty state into it, optionally copy extra files, optionally run setup commands, then open it in Visual Studio Code
 - `delete-worktree`: validate the current linked worktree before removing it
 - `codex-workspace`: run `codex` and, when invoked from a linked worktree, also add the main worktree to the workspace
 
@@ -38,8 +38,9 @@ create-worktree <branch-name>
 Behavior:
 
 - creates a linked worktree under `~/.git-worktrees/worktrees/<repo_name>/<branch_name>/`
-- creates a new local branch with the provided name
-- copies staged, unstaged, and untracked changes from the current worktree
+- creates a new local branch when the name is unused
+- copies staged, unstaged, and untracked changes from the current worktree only when creating a new branch
+- if the name matches an existing local branch or a unique remote-tracking branch, starts detached at the current `HEAD` and then switches to that branch without copying local changes
 - optionally applies repo-local setup from `setup-worktree.toml`
 - opens the new worktree in Visual Studio Code
 
@@ -106,6 +107,6 @@ Notes:
 
 ## Notes
 
-- `create-worktree` only accepts a new local branch name
+- if a branch name matches multiple remotes, `create-worktree` uses `checkout.defaultRemote` when configured; otherwise you must specify the remote branch explicitly
 - if setup commands fail, the created worktree is preserved so it can be inspected manually
 - `delete-worktree` can use `git worktree remove -f -f` when validation requires a forced removal path

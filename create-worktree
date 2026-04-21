@@ -20,9 +20,11 @@ Usage: create-worktree <branch-name>
 Creates a worktree for the specified feature branch under:
   ~/.git-worktrees/worktrees/<repo_name>/<branch_name>/
 
-The branch name must not already exist locally.
-The worktree is created from the current worktree's HEAD, the new branch is
-created there, and local staged/unstaged/untracked changes are copied over.
+If the branch does not already exist, a new local branch is created from the
+current worktree's HEAD and local staged/unstaged/untracked changes are copied
+over. If the branch already exists locally or on a remote, the worktree is
+created detached at the current HEAD and then switched to the requested
+branch without copying local changes.
 
 If the repo root contains setup-worktree.toml, it is validated before the
 worktree is created. Supported top-level properties are:
@@ -343,6 +345,84 @@ run_setup_commands() {
   done <"$SETUP_COMMANDS_FILE"
 }
 
+REQUESTED_BRANCH_MODE='new'
+REQUESTED_BRANCH_REMOTE=''
+
+resolve_requested_branch() {
+  local branch="$1"
+  local default_remote
+  local remote_ref
+  local remote_matches=()
+  local remote_list
+
+  REQUESTED_BRANCH_MODE='new'
+  REQUESTED_BRANCH_REMOTE=''
+
+  if git show-ref --verify --quiet "refs/heads/$branch"; then
+    REQUESTED_BRANCH_MODE='local'
+    return 0
+  fi
+
+  if git show-ref --verify --quiet "refs/remotes/$branch"; then
+    REQUESTED_BRANCH_MODE='remote'
+    REQUESTED_BRANCH_REMOTE="$branch"
+    return 0
+  fi
+
+  while IFS= read -r remote_ref; do
+    [ -n "${remote_ref:-}" ] || continue
+    remote_matches+=("$remote_ref")
+  done < <(git for-each-ref --format='%(refname:strip=2)' "refs/remotes/*/$branch")
+
+  if [ "${#remote_matches[@]}" -eq 0 ]; then
+    return 0
+  fi
+
+  if [ "${#remote_matches[@]}" -eq 1 ]; then
+    REQUESTED_BRANCH_MODE='remote'
+    REQUESTED_BRANCH_REMOTE="${remote_matches[0]}"
+    return 0
+  fi
+
+  default_remote=$(git config --get checkout.defaultRemote 2>/dev/null || true)
+  if [ -n "$default_remote" ] && git show-ref --verify --quiet "refs/remotes/$default_remote/$branch"; then
+    REQUESTED_BRANCH_MODE='remote'
+    REQUESTED_BRANCH_REMOTE="$default_remote/$branch"
+    return 0
+  fi
+
+  remote_list="${remote_matches[0]}"
+  for remote_ref in "${remote_matches[@]:1}"; do
+    remote_list="$remote_list, $remote_ref"
+  done
+
+  die "Branch '$branch' matches multiple remote-tracking branches: $remote_list. Specify the remote branch explicitly."
+}
+
+checkout_requested_branch() {
+  local target_repo="$1"
+  local branch="$2"
+
+  case "$REQUESTED_BRANCH_MODE" in
+    new)
+      git -C "$target_repo" switch -c "$branch"
+      ;;
+    local)
+      git -C "$target_repo" switch "$branch"
+      ;;
+    remote)
+      git -C "$target_repo" switch --track "$REQUESTED_BRANCH_REMOTE"
+      ;;
+    *)
+      die "Unsupported branch checkout mode '$REQUESTED_BRANCH_MODE'."
+      ;;
+  esac
+}
+
+should_copy_dirty_state() {
+  [ "$REQUESTED_BRANCH_MODE" = 'new' ]
+}
+
 main() {
   local repo_root
   local main_worktree
@@ -350,7 +430,6 @@ main() {
   local repo_name
   local target
   local source_head
-  local solution
   local created_worktree=false
   local SETUP_COMMANDS_FILE=''
   local SETUP_FILES_FILE=''
@@ -391,7 +470,7 @@ main() {
 
   [ -n "$branch" ] || die "Branch name cannot be empty."
   [[ ! "$branch" =~ $RESERVED_BRANCHES_REGEX ]] || die "Branch '$branch' is not a feature branch."
-  git show-ref --verify --quiet "refs/heads/$branch" && die "Local branch '$branch' already exists. create-worktree only accepts new branch names."
+  resolve_requested_branch "$branch"
 
   repo_name=$(basename "$main_worktree")
   target="$HOME/.git-worktrees/worktrees/$repo_name/$branch"
@@ -405,8 +484,10 @@ main() {
   source_head=$(git rev-parse --verify HEAD)
   git worktree add --detach "$target" "$source_head"
   created_worktree=true
-  git -C "$target" switch -c "$branch"
-  copy_dirty_state "$repo_root" "$target"
+  if should_copy_dirty_state; then
+    copy_dirty_state "$repo_root" "$target"
+  fi
+  checkout_requested_branch "$target" "$branch"
   copy_setup_files "$repo_root" "$target"
   run_setup_commands "$target"
 
