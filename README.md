@@ -3,6 +3,7 @@
 Small shell helpers for a Git worktree-based workflow:
 
 - `create-worktree`: create a linked worktree for a feature branch, copy the current dirty state into it, optionally copy extra files, optionally run setup commands, then open it in Visual Studio Code
+- `prepare-worktree`: apply repo-local `setup-worktree.toml` setup to a new worktree
 - `delete-worktree`: validate the current linked worktree before removing it
 - `codex-workspace`: run `codex` and, when invoked from a linked worktree, also add the main worktree to the workspace
 
@@ -21,10 +22,11 @@ Make the scripts executable and place this directory on your `PATH`, or symlink 
 Example:
 
 ```bash
-chmod +x create-worktree delete-worktree codex-workspace
-ln -s "$PWD/create-worktree" ~/bin/create-worktree
-ln -s "$PWD/delete-worktree" ~/bin/delete-worktree
-ln -s "$PWD/codex-workspace" ~/bin/codex-workspace
+chmod +x create-worktree prepare-worktree delete-worktree codex-workspace
+ln -s "$PWD/create-worktree" ~/.local/bin/create-worktree
+ln -s "$PWD/prepare-worktree" ~/.local/bin/prepare-worktree
+ln -s "$PWD/delete-worktree" ~/.local/bin/delete-worktree
+ln -s "$PWD/codex-workspace" ~/.local/bin/codex-workspace
 ```
 
 ## Usage
@@ -41,10 +43,25 @@ Behavior:
 - creates a new local branch when the name is unused
 - copies staged, unstaged, and untracked changes from the current worktree only when creating a new branch
 - if the name matches an existing local branch or a unique remote-tracking branch, starts detached at the current `HEAD` and then switches to that branch without copying local changes
-- optionally applies repo-local setup from `setup-worktree.toml`
+- optionally delegates repo-local setup from `setup-worktree.toml` to `prepare-worktree`
 - opens the new worktree in Visual Studio Code
 
 Branch names matching `main`, `master`, `staging`, `experimental`, or `release` are rejected.
+
+### `prepare-worktree`
+
+```bash
+prepare-worktree [<source-worktree> <new-worktree>]
+```
+
+Behavior:
+
+- reads `setup-worktree.toml` from the source worktree
+- copies configured `files` into the new worktree
+- runs configured `commands` inside the new worktree
+- exits successfully without doing anything when the source worktree has no setup config
+
+For Codex environment setup, use `prepare-worktree` as the setup command. When no arguments are provided, it reads `CODEX_SOURCE_TREE_PATH` and `CODEX_WORKTREE_PATH`.
 
 ### `delete-worktree`
 
@@ -78,7 +95,7 @@ codex --add-dir <main-worktree> ...
 
 ## Optional setup-worktree config
 
-If the repo root contains `setup-worktree.toml`, `create-worktree` validates and uses it.
+If the repo root contains `setup-worktree.toml`, `prepare-worktree` validates and uses it. `create-worktree` calls `prepare-worktree` after creating and checking out the new worktree.
 
 Supported top-level properties:
 
