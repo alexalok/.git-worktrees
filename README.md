@@ -57,8 +57,8 @@ prepare-worktree [<source-worktree> <new-worktree>]
 Behavior:
 
 - reads `setup-worktree.toml` from the source worktree
-- copies configured `files` into the new worktree
-- runs configured `commands` inside the new worktree
+- copies configured `files` into the new worktree before running setup commands
+- runs configured `commands` inside the new worktree after file copying
 - exits successfully without doing anything when the source worktree has no setup config
 
 For Codex environment setup, use `prepare-worktree` as the setup command. When no arguments are provided, it reads `CODEX_SOURCE_TREE_PATH` and `CODEX_WORKTREE_PATH`.
@@ -99,19 +99,20 @@ If the repo root contains `setup-worktree.toml`, `prepare-worktree` validates an
 
 Supported top-level properties:
 
-- `commands`: array of shell commands to run inside the new worktree
-- `files`: array of repo-root-relative paths, written with a leading `/`, to copy into the new worktree after the dirty state is copied
+- `files`: array of repo-root-relative file or directory paths, written with a leading `/`, to copy into the new worktree after the dirty state is copied
+- `commands`: array of shell commands to run inside the new worktree after configured files are copied
 
 Example:
 
 ```toml
-commands = [
-    "npm install",
-]
-
 files = [
     "/package.json",
     "/nested/package-lock.json",
+    "/example/",
+]
+
+commands = [
+    "npm install",
 ]
 ```
 
@@ -119,6 +120,8 @@ Notes:
 
 - `files` entries must start with `/`
 - `files` entries must not contain `.` or `..` path segments
+- `files` entries may point to files or directories; directories are copied as whole directories to the same path, for example `/example/` copies to `<new-worktree>/example`
+- if a destination directory already exists, it is skipped instead of merged
 - unsupported top-level keys are ignored with a warning
 - `setup-worktree.toml` is repo-local configuration; the tracked example file is `setup-worktree.example.toml`
 

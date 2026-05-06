@@ -1,8 +1,8 @@
-commands = [
-    "npm install",
-]
-
 files = [
     "/package.json",
     "/nested/package-lock.json",
+]
+
+commands = [
+    "npm install",
 ]
